@@ -18,6 +18,7 @@ add_executable(media-island
     src/main.cpp
     src/mpris.cpp
     src/island.cpp
+    src/blob.cpp
     src/x11.cpp
 )
 
