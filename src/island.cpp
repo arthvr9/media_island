@@ -1,8 +1,9 @@
 #include "island.h"
 #include "mpris.h"
+#include "x11.h"
 
 #include <QApplication>
-#include <QFontMetrics>
+#include <QFontMetricsF>
 #include <QMouseEvent>
 #include <QNetworkReply>
 #include <QPainter>
@@ -17,8 +18,11 @@ namespace {
 
 const QSizeF kCompact(200, 36);
 const QSizeF kExpanded(400, 172);
-constexpr int kMargin = 24;
+constexpr int kMargin = 40;
+constexpr int kGap = 8;
+constexpr qreal kPad = 20;
 constexpr int kArtSize = 128;
+const QString kScreenKey = QStringLiteral("screen");
 
 QString formatTime(qint64 us)
 {
@@ -42,6 +46,11 @@ QRectF controlRect(const QRectF &pill, int index)
     return QRectF(c.x() - 18, c.y() - 18, 36, 36);
 }
 
+QRectF progressRect(const QRectF &pill)
+{
+    return QRectF(pill.left() + kPad + 44, pill.top() + 98, pill.width() - 2 * kPad - 88, 4);
+}
+
 QPainterPath controlIcon(int index, const QPointF &c, bool playing)
 {
     QPainterPath path;
@@ -58,6 +67,18 @@ QPainterPath controlIcon(int index, const QPointF &c, bool playing)
     return path;
 }
 
+QPainterPath speakerIcon(const QPointF &c)
+{
+    QPainterPath path;
+    path.addRect(QRectF(c.x() - 6, c.y() - 3, 4, 6));
+    path.moveTo(c.x() - 2, c.y() - 3);
+    path.lineTo(c.x() + 4, c.y() - 7);
+    path.lineTo(c.x() + 4, c.y() + 7);
+    path.lineTo(c.x() - 2, c.y() + 3);
+    path.closeSubpath();
+    return path;
+}
+
 QColor accentOf(const QPixmap &pixmap)
 {
     const QColor avg = pixmap.toImage()
@@ -66,41 +87,36 @@ QColor accentOf(const QPixmap &pixmap)
     return QColor::fromHsv(avg.hsvHue(), avg.hsvSaturation(), std::max(avg.value(), 210));
 }
 
+QScreen *savedScreen()
+{
+    const QString name = QSettings().value(kScreenKey).toString();
+    for (QScreen *screen : QGuiApplication::screens()) {
+        if (screen->name() == name)
+            return screen;
+    }
+    return QGuiApplication::primaryScreen();
+}
+
 }
 
 Island::Island(Mpris *mpris)
     : QWidget(nullptr, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint
                            | Qt::X11BypassWindowManagerHint | Qt::WindowDoesNotAcceptFocus)
     , m_mpris(mpris)
-    , m_anim(this, "pillSize")
-    , m_snap(this, "pos")
+    , m_screen(savedScreen())
 {
     setAttribute(Qt::WA_TranslucentBackground);
     setAttribute(Qt::WA_ShowWithoutActivating);
     resize(int(kExpanded.width()) + kMargin * 2, int(kExpanded.height()) + kMargin);
+    m_maskRect = QRect(width() / 2, 0, 1, 1);
+    setMask(m_maskRect);
 
-    QEasingCurve snapCurve(QEasingCurve::OutBack);
-    snapCurve.setOvershoot(0.8);
-    m_snap.setEasingCurve(snapCurve);
-    m_snap.setDuration(350);
-
-    const QString saved = QSettings().value(QStringLiteral("screen")).toString();
-    QScreen *initial = QGuiApplication::primaryScreen();
-    for (QScreen *s : QGuiApplication::screens()) {
-        if (s->name() == saved)
-            initial = s;
-    }
-    placeOn(initial, false);
-
-    connect(qApp, &QGuiApplication::screenRemoved, this, [this](QScreen *s) {
-        if (s == m_screen)
-            placeOn(QGuiApplication::primaryScreen(), false);
-    });
-
-    connect(&m_anim, &QPropertyAnimation::finished, this, [this] {
-        if (m_mode == Mode::Hidden)
-            hide();
-    });
+    m_frame.setTimerType(Qt::PreciseTimer);
+    m_frame.setInterval(16);
+    connect(&m_frame, &QTimer::timeout, this, &Island::tick);
+    m_frameClock.start();
+    m_clock.start();
+    m_marqueeClock.start();
 
     m_peek.setSingleShot(true);
     connect(&m_peek, &QTimer::timeout, this, &Island::updateMode);
@@ -109,36 +125,91 @@ Island::Island(Mpris *mpris)
     m_collapse.setInterval(250);
     connect(&m_collapse, &QTimer::timeout, this, &Island::updateMode);
 
-    m_frame.setInterval(33);
-    connect(&m_frame, &QTimer::timeout, this, [this] { update(); });
-    m_clock.start();
+    m_volumeHud.setSingleShot(true);
+    connect(&m_volumeHud, &QTimer::timeout, this, &Island::wake);
+
+    m_scan.setInterval(500);
+    connect(&m_scan, &QTimer::timeout, this, &Island::scanDesktop);
+    m_scan.start();
+    scanDesktop();
+
+    const QPoint anchor = anchorFor(m_screen);
+    m_x.reset(anchor.x());
+    m_y.reset(anchor.y());
+    move(anchor);
+
+    connect(qApp, &QGuiApplication::screenRemoved, this, [this](QScreen *screen) {
+        if (screen == m_screen) {
+            m_screen = QGuiApplication::primaryScreen();
+            glideTo(anchorFor(m_screen), 0.5, 0.8);
+        }
+    });
 
     connect(mpris, &Mpris::changed, this, &Island::playerChanged);
     playerChanged();
 }
 
-void Island::placeOn(QScreen *screen, bool animated)
+void Island::tick()
 {
-    m_screen = screen;
-    const QRect area = screen->availableGeometry();
-    const QPoint target(area.center().x() - width() / 2, area.top() + 8);
+    const qreal dt = std::min(m_frameClock.restart() / 1000.0, 0.05);
+    for (Spring *spring : {&m_width, &m_height, &m_x, &m_y})
+        spring->step(dt);
 
-    m_snap.stop();
-    if (!animated) {
-        move(target);
-        return;
+    move(qRound(m_x.value()), qRound(m_y.value()));
+
+    QRect mask = pillRect().toAlignedRect();
+    if (mask.isEmpty())
+        mask = QRect(width() / 2, 0, 1, 1);
+    if (mask != m_maskRect) {
+        m_maskRect = mask;
+        setMask(mask);
     }
-    m_snap.setStartValue(pos());
-    m_snap.setEndValue(target);
-    m_snap.start();
+    update();
+
+    const bool settled = m_width.isSettled() && m_height.isSettled() && m_x.isSettled() && m_y.isSettled();
+    if (!settled)
+        return;
+
+    if (m_mode == Mode::Hidden) {
+        hide();
+        m_frame.stop();
+    } else if (!m_dragging && m_mode != Mode::Expanded && !m_mpris->isPlaying()) {
+        m_frame.stop();
+    }
 }
 
-void Island::setPillSize(const QSizeF &size)
+void Island::wake()
 {
-    m_size = size;
-    const QRect r = pillRect().toAlignedRect();
-    setMask(r.isEmpty() ? QRegion(width() / 2, 0, 1, 1) : QRegion(r));
-    update();
+    if (!m_frame.isActive()) {
+        m_frameClock.restart();
+        m_frame.start();
+    }
+}
+
+void Island::scanDesktop()
+{
+    const QList<x11::Client> clients = x11::visibleClients();
+    const QPoint center = m_screen->geometry().center();
+
+    m_docks.clear();
+    bool fullscreen = false;
+    for (const x11::Client &client : clients) {
+        if (client.dock)
+            m_docks.append(client.rect);
+        else if (client.rect.contains(center))
+            fullscreen = client.fullscreen;
+    }
+
+    if (!m_pressed) {
+        const QPoint anchor = anchorFor(m_screen);
+        if (anchor != QPoint(qRound(m_x.target()), qRound(m_y.target())))
+            glideTo(anchor, 0.5, 0.8);
+    }
+
+    if (fullscreen != m_fullscreen) {
+        m_fullscreen = fullscreen;
+        updateMode();
+    }
 }
 
 void Island::playerChanged()
@@ -148,22 +219,19 @@ void Island::playerChanged()
     if (track.artUrl != m_artUrl)
         loadArt(track.artUrl);
 
-    if (!track.title.isEmpty() && track.title != m_title)
+    if (!track.title.isEmpty() && track.title != m_title) {
         m_peek.start(3500);
+        m_marqueeClock.restart();
+    }
     m_title = track.title;
 
-    if (m_mpris->isPlaying())
-        m_frame.start();
-    else
-        m_frame.stop();
-
     updateMode();
-    update();
+    wake();
 }
 
 void Island::updateMode()
 {
-    if (!m_mpris->isActive())
+    if (!m_mpris->isActive() || m_fullscreen)
         setMode(Mode::Hidden);
     else if (m_hovered || m_peek.isActive())
         setMode(Mode::Expanded);
@@ -177,26 +245,48 @@ void Island::setMode(Mode mode)
         return;
     m_mode = mode;
 
-    QEasingCurve curve(QEasingCurve::OutBack);
-    curve.setOvershoot(1.2);
-    QSizeF target = kCompact;
-    int duration = 380;
+    QSizeF size = kCompact;
+    qreal response = 0.42;
+    qreal damping = 0.72;
 
     if (mode == Mode::Expanded) {
-        target = kExpanded;
-        duration = 480;
+        size = kExpanded;
+        response = 0.5;
+        damping = 0.68;
+        m_marqueeClock.restart();
     } else if (mode == Mode::Hidden) {
-        target = QSizeF(0, 0);
-        curve = QEasingCurve(QEasingCurve::InBack);
-        duration = 300;
+        size = QSizeF(0, 0);
+        response = 0.3;
+        damping = 1.0;
     }
 
-    m_anim.stop();
-    m_anim.setDuration(duration);
-    m_anim.setEasingCurve(curve);
-    m_anim.setEndValue(target);
-    m_anim.start();
-    show();
+    m_width.setTarget(size.width(), response, damping);
+    m_height.setTarget(size.height(), response * 1.15, damping);
+
+    if (mode != Mode::Hidden)
+        show();
+    wake();
+}
+
+void Island::glideTo(const QPoint &target, qreal response, qreal dampingRatio)
+{
+    m_x.setTarget(target.x(), response, dampingRatio);
+    m_y.setTarget(target.y(), response, dampingRatio);
+    wake();
+}
+
+QPoint Island::anchorFor(QScreen *screen) const
+{
+    const QRect area = screen->geometry();
+    const int x = area.center().x() - width() / 2;
+    int y = area.top() + kGap;
+
+    const QRect band(x + kMargin, y, int(kExpanded.width()), int(kExpanded.height()));
+    for (const QRect &dock : m_docks) {
+        if (dock.intersects(band))
+            y = std::max(y, dock.bottom() + 1 + kGap);
+    }
+    return {x, y};
 }
 
 void Island::loadArt(const QString &url)
@@ -237,12 +327,18 @@ void Island::setArt(const QPixmap &pixmap)
 
 QRectF Island::pillRect() const
 {
-    return QRectF((width() - m_size.width()) / 2, 0, m_size.width(), m_size.height());
+    const qreal presence = std::clamp(m_width.value() / kCompact.width(), 0.0, 1.0);
+    const qreal stretchX = std::min(std::abs(m_x.velocity()) * 0.012, 32.0) * presence;
+    const qreal stretchY = std::min(std::abs(m_y.velocity()) * 0.012, 18.0) * presence;
+
+    const qreal w = std::max(0.0, m_width.value() + stretchX - stretchY * 0.6);
+    const qreal h = std::max(0.0, m_height.value() + stretchY - stretchX * 0.2);
+    return QRectF((width() - w) / 2, 0, w, h);
 }
 
 qreal Island::expansion() const
 {
-    const qreal t = (m_size.height() - kCompact.height()) / (kExpanded.height() - kCompact.height());
+    const qreal t = (m_height.value() - kCompact.height()) / (kExpanded.height() - kCompact.height());
     return std::clamp(t, 0.0, 1.0);
 }
 
@@ -266,8 +362,7 @@ void Island::mousePressEvent(QMouseEvent *event)
     m_pressed = true;
     m_dragging = false;
     m_pressGlobal = event->globalPosition().toPoint();
-    m_dragOffset = m_pressGlobal - pos();
-    m_snap.stop();
+    m_dragOffset = event->globalPosition() - QPointF(m_x.value(), m_y.value());
 }
 
 void Island::mouseMoveEvent(QMouseEvent *event)
@@ -275,12 +370,12 @@ void Island::mouseMoveEvent(QMouseEvent *event)
     if (!m_pressed)
         return;
 
-    const QPoint global = event->globalPosition().toPoint();
-    if (!m_dragging && (global - m_pressGlobal).manhattanLength() < QApplication::startDragDistance())
+    const QPointF global = event->globalPosition();
+    if (!m_dragging && (global.toPoint() - m_pressGlobal).manhattanLength() < QApplication::startDragDistance())
         return;
 
     m_dragging = true;
-    move(global - m_dragOffset);
+    glideTo((global - m_dragOffset).toPoint(), 0.15, 0.85);
 }
 
 void Island::mouseReleaseEvent(QMouseEvent *event)
@@ -289,19 +384,53 @@ void Island::mouseReleaseEvent(QMouseEvent *event)
         return;
     m_pressed = false;
 
-    if (m_dragging) {
-        QScreen *target = QGuiApplication::screenAt(event->globalPosition().toPoint());
-        if (target)
-            QSettings().setValue(QStringLiteral("screen"), target->name());
-        placeOn(target ? target : m_screen, true);
+    if (!m_dragging) {
+        click(event->position());
         return;
     }
+    m_dragging = false;
 
+    const QPoint global = event->globalPosition().toPoint();
+    const QPoint thrown = global + (QPointF(m_x.velocity(), m_y.velocity()) * 0.2).toPoint();
+
+    QScreen *target = QGuiApplication::screenAt(thrown);
+    if (!target)
+        target = QGuiApplication::screenAt(global);
+    if (target) {
+        m_screen = target;
+        QSettings().setValue(kScreenKey, target->name());
+    }
+    glideTo(anchorFor(m_screen), 0.55, 0.7);
+}
+
+void Island::wheelEvent(QWheelEvent *event)
+{
+    if (!m_mpris->hasVolume())
+        return;
+
+    m_mpris->setVolume(m_mpris->volume() + event->angleDelta().y() / 120.0 * 0.05);
+    m_volumeHud.start(1500);
+    wake();
+}
+
+void Island::click(const QPointF &pos)
+{
     if (m_mode != Mode::Expanded)
         return;
 
     const QRectF r = pillRect();
-    const QPointF pos = event->position();
+    const QRectF bar = progressRect(r);
+
+    if (bar.adjusted(-4, -10, 4, 10).contains(pos)) {
+        const qreal fraction = std::clamp((pos.x() - bar.left()) / bar.width(), 0.0, 1.0);
+        if (m_volumeHud.isActive()) {
+            m_mpris->setVolume(fraction);
+            m_volumeHud.start(1500);
+        } else if (m_mpris->track().length > 0) {
+            m_mpris->seekTo(qint64(fraction * m_mpris->track().length));
+        }
+        return;
+    }
 
     if (controlRect(r, 0).contains(pos))
         m_mpris->previous();
@@ -348,56 +477,91 @@ void Island::paintCompact(QPainter &p, const QRectF &r)
 void Island::paintExpanded(QPainter &p, const QRectF &r)
 {
     const Track &track = m_mpris->track();
-    const qreal pad = 20;
 
-    const QRectF art(r.left() + pad, r.top() + pad, 60, 60);
+    const QRectF art(r.left() + kPad, r.top() + kPad, 60, 60);
     paintArt(p, art, 12);
-    paintBars(p, QRectF(r.right() - pad - 22, art.top() + 8, 22, 18));
+    paintBars(p, QRectF(r.right() - kPad - 22, art.top() + 8, 22, 18));
 
     const qreal textLeft = art.right() + 14;
-    const qreal textWidth = r.right() - pad - 36 - textLeft;
+    const qreal textWidth = r.right() - kPad - 36 - textLeft;
 
     QFont font = this->font();
     font.setPixelSize(15);
     font.setWeight(QFont::DemiBold);
     p.setFont(font);
     p.setPen(Qt::white);
-    p.drawText(QRectF(textLeft, art.top() + 8, textWidth, 20), Qt::AlignLeft | Qt::AlignVCenter,
-               QFontMetrics(font).elidedText(track.title, Qt::ElideRight, int(textWidth)));
+    paintMarquee(p, QRectF(textLeft, art.top() + 8, textWidth, 20), track.title);
 
     font.setPixelSize(13);
     font.setWeight(QFont::Normal);
     p.setFont(font);
     p.setPen(QColor(150, 150, 150));
-    p.drawText(QRectF(textLeft, art.top() + 32, textWidth, 18), Qt::AlignLeft | Qt::AlignVCenter,
-               QFontMetrics(font).elidedText(track.artist, Qt::ElideRight, int(textWidth)));
-
-    const qint64 pos = m_mpris->position();
-    const qint64 len = track.length;
-    const qreal barY = art.bottom() + 20;
+    paintMarquee(p, QRectF(textLeft, art.top() + 32, textWidth, 18), track.artist);
 
     font.setPixelSize(11);
     p.setFont(font);
-    p.drawText(QRectF(r.left() + pad, barY - 8, 40, 16), Qt::AlignLeft | Qt::AlignVCenter,
-               formatTime(pos));
-    if (len > 0)
-        p.drawText(QRectF(r.right() - pad - 40, barY - 8, 40, 16), Qt::AlignRight | Qt::AlignVCenter,
-                   QLatin1Char('-') + formatTime(len - pos));
+    paintProgress(p, r);
 
-    const QRectF bar(r.left() + pad + 44, barY - 2, r.width() - 2 * pad - 88, 4);
     p.setPen(Qt::NoPen);
-    p.setBrush(QColor(255, 255, 255, 60));
-    p.drawRoundedRect(bar, 2, 2);
-    if (len > 0) {
-        QRectF done = bar;
-        done.setWidth(bar.width() * std::clamp(double(pos) / len, 0.0, 1.0));
-        p.setBrush(Qt::white);
-        p.drawRoundedRect(done, 2, 2);
-    }
-
     p.setBrush(Qt::white);
     for (int i = 0; i < 3; ++i)
         p.drawPath(controlIcon(i, controlRect(r, i).center(), m_mpris->isPlaying()));
+}
+
+void Island::paintProgress(QPainter &p, const QRectF &r)
+{
+    const QRectF bar = progressRect(r);
+    const QRectF left(r.left() + kPad, bar.center().y() - 8, 40, 16);
+    const QRectF right(r.right() - kPad - 40, bar.center().y() - 8, 40, 16);
+
+    QColor fillColor = Qt::white;
+    qreal fill = 0;
+
+    if (m_volumeHud.isActive()) {
+        fill = m_mpris->volume();
+        fillColor = m_accent;
+        p.fillPath(speakerIcon(QPointF(left.left() + 8, left.center().y())), p.pen().color());
+        p.drawText(right, Qt::AlignRight | Qt::AlignVCenter, QStringLiteral("%1%").arg(qRound(fill * 100)));
+    } else {
+        const qint64 pos = m_mpris->position();
+        const qint64 len = m_mpris->track().length;
+        p.drawText(left, Qt::AlignLeft | Qt::AlignVCenter, formatTime(pos));
+        if (len > 0) {
+            fill = double(pos) / len;
+            p.drawText(right, Qt::AlignRight | Qt::AlignVCenter, QLatin1Char('-') + formatTime(len - pos));
+        }
+    }
+
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(255, 255, 255, 60));
+    p.drawRoundedRect(bar, 2, 2);
+
+    QRectF done = bar;
+    done.setWidth(bar.width() * std::clamp(fill, 0.0, 1.0));
+    p.setBrush(fillColor);
+    p.drawRoundedRect(done, 2, 2);
+}
+
+void Island::paintMarquee(QPainter &p, const QRectF &box, const QString &text)
+{
+    const qreal textWidth = QFontMetricsF(p.font()).horizontalAdvance(text);
+    if (textWidth <= box.width()) {
+        p.drawText(box, Qt::AlignLeft | Qt::AlignVCenter, text);
+        return;
+    }
+
+    constexpr qreal gap = 40;
+    constexpr qreal speed = 30;
+    constexpr qreal pause = 2.0;
+    const qreal loop = textWidth + gap;
+    const qreal t = std::fmod(m_marqueeClock.elapsed() / 1000.0, pause + loop / speed);
+    const qreal offset = std::max(0.0, t - pause) * speed;
+
+    p.save();
+    p.setClipRect(box, Qt::IntersectClip);
+    for (qreal x : {box.left() - offset, box.left() - offset + loop})
+        p.drawText(QRectF(x, box.top(), textWidth + 1, box.height()), Qt::AlignLeft | Qt::AlignVCenter, text);
+    p.restore();
 }
 
 void Island::paintArt(QPainter &p, const QRectF &box, qreal radius)

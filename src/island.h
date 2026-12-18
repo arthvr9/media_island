@@ -1,9 +1,10 @@
 #pragma once
 
+#include "spring.h"
+
 #include <QElapsedTimer>
 #include <QNetworkAccessManager>
 #include <QPixmap>
-#include <QPropertyAnimation>
 #include <QTimer>
 #include <QWidget>
 
@@ -12,13 +13,9 @@ class Mpris;
 class Island : public QWidget
 {
     Q_OBJECT
-    Q_PROPERTY(QSizeF pillSize READ pillSize WRITE setPillSize)
 
 public:
     explicit Island(Mpris *mpris);
-
-    QSizeF pillSize() const { return m_size; }
-    void setPillSize(const QSizeF &size);
 
 protected:
     void paintEvent(QPaintEvent *) override;
@@ -27,14 +24,20 @@ protected:
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void wheelEvent(QWheelEvent *event) override;
 
 private:
     enum class Mode { Hidden, Compact, Expanded };
 
-    void placeOn(QScreen *screen, bool animated);
+    void tick();
+    void wake();
+    void scanDesktop();
     void playerChanged();
     void updateMode();
     void setMode(Mode mode);
+    void glideTo(const QPoint &target, qreal response, qreal dampingRatio);
+    QPoint anchorFor(QScreen *screen) const;
+    void click(const QPointF &pos);
     void loadArt(const QString &url);
     void setArt(const QPixmap &pixmap);
 
@@ -42,24 +45,39 @@ private:
     qreal expansion() const;
     void paintCompact(QPainter &p, const QRectF &r);
     void paintExpanded(QPainter &p, const QRectF &r);
+    void paintProgress(QPainter &p, const QRectF &r);
     void paintArt(QPainter &p, const QRectF &box, qreal radius);
     void paintBars(QPainter &p, const QRectF &box);
+    void paintMarquee(QPainter &p, const QRectF &box, const QString &text);
 
     Mpris *m_mpris;
-    QPropertyAnimation m_anim;
-    QPropertyAnimation m_snap;
-    QScreen *m_screen = nullptr;
-    QPoint m_pressGlobal;
-    QPoint m_dragOffset;
-    bool m_pressed = false;
-    bool m_dragging = false;
-    QSizeF m_size;
     Mode m_mode = Mode::Hidden;
-    bool m_hovered = false;
+
+    Spring m_width;
+    Spring m_height;
+    Spring m_x;
+    Spring m_y;
+    QTimer m_frame;
+    QElapsedTimer m_frameClock;
+    QElapsedTimer m_clock;
+    QElapsedTimer m_marqueeClock;
+    QRect m_maskRect;
+
     QTimer m_peek;
     QTimer m_collapse;
-    QTimer m_frame;
-    QElapsedTimer m_clock;
+    QTimer m_volumeHud;
+    QTimer m_scan;
+    bool m_hovered = false;
+
+    QScreen *m_screen = nullptr;
+    QList<QRect> m_docks;
+    bool m_fullscreen = false;
+
+    QPoint m_pressGlobal;
+    QPointF m_dragOffset;
+    bool m_pressed = false;
+    bool m_dragging = false;
+
     QNetworkAccessManager m_net;
     QString m_artUrl;
     QString m_title;

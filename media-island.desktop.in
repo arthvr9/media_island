@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Media Island
+Comment=Mídia tocando no topo da tela
+Exec=@CMAKE_INSTALL_FULL_BINDIR@/media-island
+Terminal=false
+NoDisplay=true
