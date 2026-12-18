@@ -6,7 +6,7 @@ uma ilhazinha no topo da tela mostrando o que tá tocando, no estilo da dynamic 
 
 ## build
 
-precisa de `qt6-base-dev`, `libxcb1-dev`, `cmake` e `pkg-config`. feito pra x11 (xfce).
+precisa de `qt6-base-dev`, `libxcb1-dev`, `libxcb-shape0-dev`, `cmake` e `pkg-config`. feito pra x11 (xfce).
 
 ```
 cmake -B build

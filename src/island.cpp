@@ -113,9 +113,6 @@ Island::Island(Mpris *mpris)
     setAttribute(Qt::WA_ShowWithoutActivating);
     resize(int(std::max(kExpanded.width(), kArtwork.width())) + kMargin * 2,
            int(std::max(kExpanded.height(), kArtwork.height())) + kMargin * 2);
-    m_mask = QRegion(width() / 2, kMargin, 1, 1);
-    setMask(m_mask);
-
     for (Spring &button : m_buttons)
         button.reset(1);
 
@@ -140,6 +137,8 @@ Island::Island(Mpris *mpris)
     connect(&m_scan, &QTimer::timeout, this, &Island::scanDesktop);
     m_scan.start();
     scanDesktop();
+    updateMask(true);
+    x11::markAsDock(winId());
 
     const QPoint anchor = anchorFor(m_screen);
     m_x.reset(anchor.x());
@@ -188,7 +187,7 @@ void Island::tick()
 
     const qint64 now = m_clock.elapsed();
     m_ripples.removeIf([now](const Ripple &ripple) { return now - ripple.born > kRippleMs; });
-    update(before | m_mask.boundingRect());
+    repaint((before | m_mask.boundingRect()).adjusted(-2, -2, 2, 2));
 
     const bool buttonsSettled = std::all_of(m_buttons.begin(), m_buttons.end(),
                                             [](const Spring &s) { return s.isSettled(); });
@@ -207,21 +206,21 @@ void Island::tick()
     }
 }
 
-void Island::updateMask()
+void Island::updateMask(bool force)
 {
     QRegion region;
-    if (!pillRect().isEmpty()) {
-        const QPolygon outline = pressTransform().map(m_shape).toFillPolygon().toPolygon();
-        const QRegion core(outline, Qt::WindingFill);
-        region = core | core.translated(1, 0) | core.translated(-1, 0) | core.translated(0, 1) | core.translated(0, -1);
-    }
-    if (region.isEmpty())
-        region = QRegion(width() / 2, kMargin, 1, 1);
+    if (!pillRect().isEmpty())
+        region = QRegion(pressTransform().map(m_shape).toFillPolygon().toPolygon(), Qt::WindingFill);
 
-    if (region != m_mask) {
-        m_mask = region;
-        setMask(region);
-    }
+    if (region == m_mask && !force)
+        return;
+    m_mask = region;
+
+    x11::setInputShape(winId(), region);
+    if (m_composited)
+        clearMask();
+    else
+        setMask(region.isEmpty() ? QRegion(width() / 2, kMargin, 1, 1) : region);
 }
 
 void Island::wake()
@@ -234,6 +233,13 @@ void Island::wake()
 
 void Island::scanDesktop()
 {
+    const bool composited = x11::hasCompositor();
+    if (composited != m_composited) {
+        m_composited = composited;
+        updateMask(true);
+        update();
+    }
+
     const QList<x11::Client> clients = x11::visibleClients();
     const QPoint center = m_screen->geometry().center();
 
@@ -320,8 +326,10 @@ void Island::setMode(Mode mode)
     m_height.setTarget(size.height(), response * 1.15, damping);
     m_artMorph.setTarget(mode == Mode::Artwork ? 1 : 0, 0.5, 0.72);
 
-    if (mode != Mode::Hidden)
+    if (mode != Mode::Hidden && !isVisible()) {
         show();
+        x11::markAsDock(winId());
+    }
     wake();
 }
 

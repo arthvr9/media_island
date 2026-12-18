@@ -40,7 +40,7 @@ private:
 
     void tick();
     void wake();
-    void updateMask();
+    void updateMask(bool force = false);
     void scanDesktop();
     void playerChanged();
     void updateMode();
@@ -96,6 +96,7 @@ private:
     QScreen *m_screen = nullptr;
     QList<QRect> m_docks;
     bool m_fullscreen = false;
+    bool m_composited = false;
 
     QPoint m_pressGlobal;
     QPointF m_dragOffset;

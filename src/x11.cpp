@@ -3,6 +3,7 @@
 #include <QGuiApplication>
 #include <QtGui/qguiapplication_platform.h>
 
+#include <xcb/shape.h>
 #include <xcb/xcb.h>
 
 #include <cstdlib>
@@ -37,6 +38,7 @@ struct Atoms
     xcb_atom_t hidden;
     xcb_atom_t type;
     xcb_atom_t dock;
+    xcb_atom_t compositor;
 };
 
 const Atoms &atoms(xcb_connection_t *c)
@@ -50,6 +52,7 @@ const Atoms &atoms(xcb_connection_t *c)
         intern(c, "_NET_WM_STATE_HIDDEN"),
         intern(c, "_NET_WM_WINDOW_TYPE"),
         intern(c, "_NET_WM_WINDOW_TYPE_DOCK"),
+        intern(c, "_NET_WM_CM_S0"),
     };
     return cache;
 }
@@ -125,6 +128,46 @@ QList<Client> visibleClients()
                         type.contains(a.dock), state.contains(a.fullscreen)});
     }
     return clients;
+}
+
+bool hasCompositor()
+{
+    auto *native = qApp->nativeInterface<QNativeInterface::QX11Application>();
+    if (!native)
+        return false;
+
+    xcb_connection_t *c = native->connection();
+    const auto reply = fetch(xcb_get_selection_owner_reply, c, xcb_get_selection_owner(c, atoms(c).compositor));
+    return reply && reply->owner != XCB_NONE;
+}
+
+void setInputShape(WId window, const QRegion &region)
+{
+    auto *native = qApp->nativeInterface<QNativeInterface::QX11Application>();
+    if (!native)
+        return;
+
+    QList<xcb_rectangle_t> rects;
+    rects.reserve(region.rectCount());
+    for (const QRect &r : region)
+        rects.append({int16_t(r.x()), int16_t(r.y()), uint16_t(r.width()), uint16_t(r.height())});
+
+    xcb_connection_t *c = native->connection();
+    xcb_shape_rectangles(c, XCB_SHAPE_SO_SET, XCB_SHAPE_SK_INPUT, XCB_CLIP_ORDERING_UNSORTED,
+                         xcb_window_t(window), 0, 0, uint32_t(rects.size()), rects.constData());
+    xcb_flush(c);
+}
+
+void markAsDock(WId window)
+{
+    auto *native = qApp->nativeInterface<QNativeInterface::QX11Application>();
+    if (!native)
+        return;
+
+    xcb_connection_t *c = native->connection();
+    const Atoms &a = atoms(c);
+    xcb_change_property(c, XCB_PROP_MODE_REPLACE, xcb_window_t(window), a.type, XCB_ATOM_ATOM, 32, 1, &a.dock);
+    xcb_flush(c);
 }
 
 }
